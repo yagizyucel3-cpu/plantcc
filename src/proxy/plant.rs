@@ -65,6 +65,8 @@ const MAX_FETCH_TRIES: u8 = 3;
 const SKIP_FOR: Duration = Duration::from_secs(20);
 /// After a respawn, wait for the server to move us to the door.
 const RESPAWN_WAIT: Duration = Duration::from_millis(2500);
+/// Waiting for the world to load again after re-entering it.
+const REJOIN_WAIT: Duration = Duration::from_secs(10);
 /// Respawns in a row (stuck walks) before auto plant gives up.
 const MAX_STUCK_RESPAWNS: u8 = 3;
 
@@ -119,6 +121,12 @@ pub struct Plant {
     respawned_unreachable: bool,
     /// Respawns after stuck walks, since the last planted seed.
     stuck_respawns: u8,
+    /// Where we stood when the respawn was sent, and how far the fallbacks got
+    /// (1: respawn sent, 2: the world was entered again).
+    respawn_from: Option<(i32, i32)>,
+    respawn_stage: u8,
+    /// We re-enter the world to get to the door: the world change keeps the respawn flags.
+    rejoining: bool,
     /// Tiles asked for in this run.
     requested: usize,
     /// The refused tiles were already tried a second time.
@@ -147,6 +155,9 @@ impl Default for Plant {
             respawned: false,
             respawned_unreachable: false,
             stuck_respawns: 0,
+            respawn_from: None,
+            respawn_stage: 0,
+            rejoining: false,
             requested: 0,
             rechecked: false,
             phase: Phase::Planting,
@@ -294,10 +305,32 @@ fn stop(ic: &mut Interceptor, why: impl Into<String>) {
 fn respawn_now(ic: &mut Interceptor, now: Instant, why: impl Into<String>) {
     keywalk::cancel(ic);
     ic.plant.skipped.clear();
+    ic.plant.respawn_from = ic.session.pos.map(tile_of);
+    ic.plant.respawn_stage = 1;
     ic.emit(Effect::respawn());
     ic.plant.phase = Phase::Respawning(now + RESPAWN_WAIT);
     tracing::info!("plant: respawn sent");
     say(ic, why);
+}
+
+/// The respawn wait is over. If we did not move the server ignored the respawn:
+/// leave and enter the world again instead, which puts us at the door as well.
+fn after_respawn(ic: &mut Interceptor, now: Instant) {
+    ic.plant.phase = Phase::Planting;
+    let moved = match (ic.plant.respawn_from, ic.session.pos.map(tile_of)) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    };
+    if moved || ic.plant.respawn_stage >= 2 {
+        ic.plant.rejoining = false;
+        return;
+    }
+    let Some(world) = ic.session.world.clone() else { return };
+    ic.plant.respawn_stage = 2;
+    ic.plant.rejoining = true;
+    say(ic, "Respawn did not move us: entering the world again to get to the door");
+    super::warp::go_to(ic, &world);
+    ic.plant.phase = Phase::Respawning(now + REJOIN_WAIT);
 }
 
 /// A walk failed: respawn and go on from the door a few times, then give up.
@@ -339,9 +372,15 @@ pub fn tick(ic: &mut Interceptor, now: Instant) {
             }
             return;
         }
-        Phase::Moving(until) | Phase::Respawning(until) => {
+        Phase::Moving(until) => {
             if now >= until {
                 ic.plant.phase = Phase::Planting;
+            }
+            return;
+        }
+        Phase::Respawning(until) => {
+            if now >= until {
+                after_respawn(ic, now);
             }
             return;
         }
@@ -643,6 +682,8 @@ fn finish(ic: &mut Interceptor, left: &[(i32, i32)]) {
 
 /// A world change forgets what we asked for and where we started.
 pub fn reset(ic: &mut Interceptor) {
+    // Entering the world again on purpose (to reach the door) must not undo the respawn bookkeeping.
+    let rejoined = std::mem::take(&mut ic.plant.rejoining);
     ic.plant.asked.clear();
     ic.plant.skipped.clear();
     ic.plant.requested = 0;
@@ -650,9 +691,13 @@ pub fn reset(ic: &mut Interceptor) {
     ic.plant.home = None;
     ic.plant.phase = Phase::Planting;
     ic.plant.fetch_tries = 0;
-    ic.plant.respawned = false;
-    ic.plant.respawned_unreachable = false;
-    ic.plant.stuck_respawns = 0;
+    ic.plant.respawned &= rejoined;
+    ic.plant.respawned_unreachable &= rejoined;
+    if !rejoined {
+        ic.plant.stuck_respawns = 0;
+    }
+    ic.plant.respawn_stage = 0;
+    ic.plant.respawn_from = None;
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -1254,5 +1299,26 @@ mod tests {
         assert!(!ic.plant.auto, "should have finished");
         assert_eq!(respawns, 1);
         assert_eq!(ic.world.as_ref().unwrap().tile(8, 3).unwrap().fg, 0);
+    }
+
+    #[test]
+    fn enters_the_world_again_when_the_respawn_does_nothing() {
+        let mut ic = ic();
+        ic.session.net_id = Some(1);
+        ic.plant.respawn = true;
+        ic.world.as_mut().unwrap().add_object(DIRT_SEED as u16, 8.0 * 32.0, 3.0 * 32.0, 50);
+        ic.inventory = backpack_without_seeds();
+        ic.plant.auto = true;
+        let now = Instant::now();
+        tick(&mut ic, now);
+        assert!(sent_text(&mut ic).iter().any(|t| t.starts_with("action|respawn")));
+        // We did not move: the world is left and entered again.
+        let later = now + RESPAWN_WAIT + Duration::from_millis(10);
+        tick(&mut ic, later);
+        assert!(sent_text(&mut ic).iter().any(|t| t.starts_with("action|quit_to_exit")));
+        assert!(ic.plant.rejoining);
+        // The new map arrives: the respawn is still counted as done, so it is not repeated.
+        reset(&mut ic);
+        assert!(!ic.plant.rejoining && ic.plant.respawned);
     }
 }
